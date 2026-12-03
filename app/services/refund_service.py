@@ -43,6 +43,16 @@ class RefundService:
             logger.info("skip_vnpay_refund_for_cash", payment_id=payment.id)
             return None
 
+        existing_result = await self.db.execute(
+            select(RefundTransaction)
+            .where(RefundTransaction.payment_transaction_id == payment.id)
+            .order_by(RefundTransaction.id.desc())
+            .limit(1)
+        )
+        existing_refund = existing_result.scalar_one_or_none()
+        if existing_refund:
+            return existing_refund
+
         refund_amount = amount or payment.amount
         vnp_request_id = f"RF{uuid.uuid4().hex[:16]}"
 

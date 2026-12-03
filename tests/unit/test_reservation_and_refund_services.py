@@ -66,6 +66,71 @@ async def test_confirm_payment_success_flow():
 
 
 @pytest.mark.asyncio
+async def test_late_payment_keeps_cancelled_reservation_and_requests_refund():
+    mock_db = AsyncMock()
+    mock_db.add = MagicMock()
+    mock_db.commit = AsyncMock()
+    mock_db.refresh = AsyncMock()
+    service = ReservationService(mock_db, AsyncMock())
+    reservation = Reservation(
+        id=101,
+        user_id=10,
+        showtime_id=1,
+        status=ReservationStatus.CANCELLED,
+        total_price=Decimal("150000"),
+        notes="Đã hủy: Hết thời gian thanh toán",
+    )
+    mock_db.execute.side_effect = [
+        MagicMock(scalar_one_or_none=lambda: reservation),
+        MagicMock(scalar_one_or_none=lambda: None),
+    ]
+    refund = MagicMock(admin_note=None)
+
+    with patch("app.services.refund_service.RefundService.initiate_refund", new_callable=AsyncMock) as initiate_refund:
+        initiate_refund.return_value = refund
+        result = await service.confirm_payment_success(
+            reservation_id=101,
+            vnp_params={
+                "vnp_TxnRef": "CVN_101_123",
+                "vnp_TransactionNo": "987654",
+                "vnp_ResponseCode": "00",
+            },
+        )
+
+    payment = next(
+        item for call in mock_db.add.call_args_list for item in call.args
+        if isinstance(item, PaymentTransaction)
+    )
+    assert result.status == ReservationStatus.CANCELLED
+    assert payment.status == "success"
+    assert "đơn giữ trạng thái hủy" in result.notes
+    assert refund.admin_note
+    initiate_refund.assert_awaited_once()
+    mock_db.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_initiate_refund_returns_existing_refund_without_retry():
+    mock_db = AsyncMock()
+    existing_refund = RefundTransaction(id=5, payment_transaction_id=20, status="manual_required")
+    mock_db.execute.return_value = MagicMock(scalar_one_or_none=lambda: existing_refund)
+    service = RefundService(mock_db)
+    payment = PaymentTransaction(
+        id=20,
+        reservation_id=10,
+        amount=Decimal("150000"),
+        payment_method="vnpay",
+        vnp_txn_ref="CVN_10_123",
+    )
+
+    with patch.object(service, "_call_vnpay_refund_api", new_callable=AsyncMock) as call_refund_api:
+        result = await service.initiate_refund(payment, reason="Late payment")
+
+    assert result is existing_refund
+    call_refund_api.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_refund_service_list_refunds():
     """Test RefundService list_refunds combining transactions and cash cancellations."""
     mock_db = AsyncMock()

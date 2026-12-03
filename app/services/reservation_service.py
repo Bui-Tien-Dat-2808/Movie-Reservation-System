@@ -3,7 +3,7 @@ from decimal import Decimal
 from typing import List, Optional
 
 import structlog
-from sqlalchemy import func, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -1009,6 +1009,59 @@ class ReservationService:
 
         if reservation.status == ReservationStatus.CONFIRMED:
             return reservation  # Already confirmed (e.g., IPN vs Return callback race)
+
+        if reservation.status == ReservationStatus.CANCELLED and payment_method == "vnpay":
+            from app.models.payment import PaymentTransaction
+
+            vnp_txn_ref = vnp_params.get("vnp_TxnRef", f"RES_{reservation.id}")
+            existing_tx_result = await self.db.execute(
+                select(PaymentTransaction).where(PaymentTransaction.vnp_txn_ref == vnp_txn_ref)
+            )
+            payment = existing_tx_result.scalar_one_or_none()
+            if payment:
+                payment.status = "success"
+                payment.transaction_no = vnp_params.get("vnp_TransactionNo")
+                payment.bank_code = vnp_params.get("vnp_BankCode")
+                payment.card_type = vnp_params.get("vnp_CardType")
+                payment.response_code = vnp_params.get("vnp_ResponseCode", "00")
+                payment.pay_date = datetime.now(timezone.utc)
+            else:
+                payment = PaymentTransaction(
+                    reservation_id=reservation.id,
+                    amount=reservation.total_price,
+                    payment_method=payment_method,
+                    vnp_txn_ref=vnp_txn_ref,
+                    transaction_no=vnp_params.get("vnp_TransactionNo"),
+                    bank_code=vnp_params.get("vnp_BankCode"),
+                    card_type=vnp_params.get("vnp_CardType"),
+                    response_code=vnp_params.get("vnp_ResponseCode", "00"),
+                    status="success",
+                    pay_date=datetime.now(timezone.utc),
+                )
+                self.db.add(payment)
+
+            late_payment_note = (
+                "Thanh toán VNPay thành công sau khi đơn đã hủy; "
+                "đơn giữ trạng thái hủy và giao dịch được chuyển hoàn tiền/đối soát."
+            )
+            if late_payment_note not in (reservation.notes or ""):
+                separator = " | " if reservation.notes else ""
+                reservation.notes = f"{reservation.notes or ''}{separator}{late_payment_note}"[:500]
+            self.db.add(reservation)
+            await self.db.flush()
+
+            from app.services.refund_service import RefundService
+
+            refund = await RefundService(self.db).initiate_refund(
+                payment,
+                reason="Thanh toán thành công sau khi đơn đặt vé đã hủy",
+            )
+            if refund and not refund.admin_note:
+                refund.admin_note = "Thanh toán đến sau khi đơn đã hủy; giữ đơn ở trạng thái hủy."
+
+            await self.db.commit()
+            await self.db.refresh(reservation)
+            return reservation
 
         # 1. Update Reservation status
         reservation.status = ReservationStatus.CONFIRMED

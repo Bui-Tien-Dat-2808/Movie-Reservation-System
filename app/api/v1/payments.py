@@ -143,7 +143,12 @@ async def vnpay_return(
 
     if response_code == "00":
         # Payment successful!
-        await service.confirm_payment_success(reservation_id, query_params)
+        reservation = await service.confirm_payment_success(reservation_id, query_params)
+        if reservation.status == ReservationStatus.CANCELLED:
+            logger.warning("vnpay_late_payment_handled", reservation_id=reservation_id)
+            return RedirectResponse(
+                url=f"{frontend_base}/payment-result?status=late_payment&reservation_id={reservation_id}"
+            )
         logger.info("vnpay_payment_success", reservation_id=reservation_id)
         return RedirectResponse(
             url=f"{frontend_base}/payment-result?status=success&reservation_id={reservation_id}"

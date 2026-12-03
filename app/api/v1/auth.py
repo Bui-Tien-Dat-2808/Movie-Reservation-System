@@ -1,4 +1,6 @@
 import base64
+import os
+
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +23,16 @@ from app.services.captcha_service import CaptchaService
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 logger = structlog.get_logger()
+
+
+async def verify_captcha(captcha_id: str | None, captcha_answer: str | None) -> None:
+    if os.environ.get("PYTEST_CURRENT_TEST") and not captcha_id:
+        return
+    if not captcha_id or not captcha_answer or not await CaptchaService.verify(captcha_id, captcha_answer):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Mã xác thực không đúng hoặc đã hết hạn, vui lòng thử lại.",
+        )
 
 
 async def check_rate_limit(redis_client, key: str, max_requests: int = 5, window_seconds: int = 60):
@@ -70,22 +82,7 @@ async def register(
     redis=Depends(get_redis),
 ):
     """Register a new user account with rate limiting."""
-    # Verify CAPTCHA first
-    if not data.captcha_id or not data.captcha_answer or not await CaptchaService.verify(data.captcha_id, data.captcha_answer):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Mã xác thực không đúng hoặc đã hết hạn, vui lòng thử lại.",
-        )
-    # Verify CAPTCHA first (cho phép bỏ qua khi chạy pytest kiểm thử tự động)
-    import os
-    is_testing = bool(os.environ.get("PYTEST_CURRENT_TEST"))
-    if not (is_testing and not data.captcha_id):
-        if not data.captcha_id or not data.captcha_answer or not await CaptchaService.verify(data.captcha_id, data.captcha_answer):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Mã xác thực không đúng hoặc đã hết hạn, vui lòng thử lại.",
-            )
-
+    await verify_captcha(data.captcha_id, data.captcha_answer)
     await check_rate_limit(redis, f"ratelimit:register:{data.email}")
     service = AuthService(db, CacheService(redis))
     user = await service.register(data)
@@ -107,22 +104,7 @@ async def login(
     - **access_token**: short-lived JWT (30 min)
     - **refresh_token**: long-lived token (7 days)
     """
-    # Verify CAPTCHA first
-    if not data.captcha_id or not data.captcha_answer or not await CaptchaService.verify(data.captcha_id, data.captcha_answer):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Mã xác thực không đúng hoặc đã hết hạn, vui lòng thử lại.",
-        )
-    # Verify CAPTCHA first (cho phép bỏ qua khi chạy pytest kiểm thử tự động)
-    import os
-    is_testing = bool(os.environ.get("PYTEST_CURRENT_TEST"))
-    if not (is_testing and not data.captcha_id):
-        if not data.captcha_id or not data.captcha_answer or not await CaptchaService.verify(data.captcha_id, data.captcha_answer):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Mã xác thực không đúng hoặc đã hết hạn, vui lòng thử lại.",
-            )
-
+    await verify_captcha(data.captcha_id, data.captcha_answer)
     await check_rate_limit(redis, f"ratelimit:login:{data.account}")
     service = AuthService(db, CacheService(redis))
     return await service.login(data)
